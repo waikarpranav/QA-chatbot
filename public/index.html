@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PDF Q&A Assistant</title>
+  <meta name="description" content="Upload a PDF and ask questions. Answers are grounded strictly in the document with page-number citations." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Source+Serif+4:ital,opsz,wght@0,8..60,400;0,8..60,600;1,8..60,400&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+
+<!-- ─── Header ─────────────────────────────────────────────────────────── -->
+<header class="app-header">
+  <div class="header-inner">
+    <div class="logo">
+      <span class="logo-text">PDF Q&amp;A <span class="logo-accent">Assistant</span></span>
+    </div>
+    <p class="header-tagline">Answers grounded strictly in the document · page citations on every response</p>
+  </div>
+</header>
+
+<!-- ─── Main layout ─────────────────────────────────────────────────────── -->
+<main class="app-main">
+
+  <!-- Sidebar: document library -->
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-header">
+      <span class="sidebar-title">Document Library</span>
+      <span class="doc-count" id="docCount">0</span>
+    </div>
+
+    <div class="doc-list" id="docList">
+      <div class="empty-state" id="emptyState">
+        <p>No documents loaded.<br/>Upload a PDF below to begin.</p>
+      </div>
+    </div>
+
+    <!-- Upload zone -->
+    <div class="upload-area" id="uploadArea">
+      <div class="upload-inner" id="dropZone">
+        <p class="upload-label">Drop PDF here</p>
+        <p class="upload-sub">or</p>
+        <label class="upload-btn" for="fileInput" id="uploadBtnLabel">
+          Select file
+          <input type="file" id="fileInput" accept=".pdf,application/pdf" hidden />
+        </label>
+        <p class="upload-limit">Max 50 MB · PDF only</p>
+      </div>
+      <div class="upload-progress" id="uploadProgress" hidden>
+        <div class="progress-bar">
+          <div class="progress-fill" id="progressFill"></div>
+        </div>
+        <span class="progress-label" id="progressLabel">Parsing document...</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Main area -->
+  <section class="chat-panel" id="chatPanel">
+
+    <!-- Welcome state -->
+    <div class="welcome" id="welcomeScreen">
+      <div class="welcome-card">
+        <h1 class="welcome-title">PDF Q&amp;A Assistant</h1>
+        <p class="welcome-desc">
+          Select a document from the library to open a Q&amp;A session.<br/>
+          Upload additional documents using the panel below.
+        </p>
+        <ul class="feature-list">
+          <li>Answers grounded strictly in the document — no outside knowledge</li>
+          <li>Page-number citations on every specific claim</li>
+          <li>Conversation memory per document</li>
+          <li>Multiple documents, each as its own session</li>
+          <li>Scanned or image-only PDFs detected and flagged</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- Active document session -->
+    <div class="chat-workspace" id="chatWorkspace" hidden>
+      <div class="chat-doc-header" id="chatDocHeader">
+        <div class="chat-doc-info">
+          <div>
+            <p class="chat-doc-name" id="chatDocName">Document</p>
+            <p class="chat-doc-meta" id="chatDocMeta">— pages · — chunks</p>
+          </div>
+        </div>
+        <button class="clear-btn" id="clearChatBtn" title="Clear conversation history">Clear session</button>
+      </div>
+
+      <!-- Q&A transcript -->
+      <div class="messages" id="messages" role="log" aria-live="polite"></div>
+
+      <!-- Input -->
+      <div class="input-bar">
+        <div class="input-wrap">
+          <textarea
+            id="questionInput"
+            class="question-input"
+            placeholder="Ask a question about this document..."
+            rows="1"
+            aria-label="Your question"
+          ></textarea>
+          <button class="send-btn" id="sendBtn" aria-label="Send question">
+            <span class="send-icon">&#9658;</span>
+          </button>
+        </div>
+        <p class="input-hint"><kbd>Enter</kbd> to send &nbsp;·&nbsp; <kbd>Shift+Enter</kbd> for new line</p>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<!-- ─── Toasts ──────────────────────────────────────────────────────────── -->
+<div class="toast-container" id="toastContainer" aria-live="assertive"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
