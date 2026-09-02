@@ -38,8 +38,6 @@ function tokenise(text) {
 function termFreq(tokens) {
   const tf = {};
   for (const t of tokens) tf[t] = (tf[t] || 0) + 1;
-  const total = tokens.length || 1;
-  for (const t in tf) tf[t] /= total;
   return tf;
 }
 
@@ -51,8 +49,6 @@ function termFreq(tokens) {
  * Returns an index object to be stored in memory alongside the doc.
  */
 function buildIndex(chunks) {
-  const N = chunks.length;
-
   // Tokenise every chunk and compute term frequencies.
   const tokenised = chunks.map(c => tokenise(c.text));
   const tfs       = tokenised.map(termFreq);
@@ -60,24 +56,14 @@ function buildIndex(chunks) {
   // Document frequency: how many chunks contain each term.
   const df = {};
   for (const tokens of tokenised) {
-    for (const t of new Set(tokens)) df[t] = (df[t] || 0) + 1;
-  }
-
-  // IDF: log( (N+1) / (df+1) ) + 1  (smooth variant)
-  function idf(term) {
-    return Math.log((N + 1) / ((df[term] || 0) + 1)) + 1;
-  }
-
-  // Pre-compute TF-IDF vectors for all chunks.
-  const vectors = tfs.map(tf => {
-    const vec = {};
-    for (const [term, freq] of Object.entries(tf)) {
-      vec[term] = freq * idf(term);
+    for (const t of new Set(tokens)) {
+      df[t] = (df[t] || 0) + 1;
     }
-    return vec;
-  });
+  }
 
-  return { chunks, vectors, idf, df, N };
+  // Notice we deleted all the IDF and Vector math!
+  // We just return the raw counts so server.js can insert them.
+  return { chunks, tfs, df };
 }
 
 // ── Cosine similarity ─────────────────────────────────────────────────────────
@@ -104,33 +90,4 @@ function cosineSim(a, b) {
   return mag === 0 ? 0 : dotProduct(a, b) / mag;
 }
 
-// ── Query ─────────────────────────────────────────────────────────────────────
-
-/**
- * Retrieve the top-k chunks most relevant to `query`.
- * Returns an array of { text, pages, score } sorted descending by score.
- */
-function query(index, queryText, k = 5) {
-  const qTokens = tokenise(queryText);
-  const qTf     = termFreq(qTokens);
-
-  // Build query TF-IDF vector using the index's IDF.
-  const qVec = {};
-  for (const [term, freq] of Object.entries(qTf)) {
-    qVec[term] = freq * index.idf(term);
-  }
-
-  const scored = index.vectors.map((vec, i) => ({
-    chunk: index.chunks[i],
-    score: cosineSim(qVec, vec),
-  }));
-
-  scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, k).filter(r => r.score > 0).map(r => ({
-    text:  r.chunk.text,
-    pages: r.chunk.pages,
-    score: r.score,
-  }));
-}
-
-module.exports = { buildIndex, query };
+module.exports = { buildIndex };

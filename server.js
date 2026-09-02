@@ -22,7 +22,48 @@ const multer   = require('multer');
 const pdfParse = require('pdf-parse');
 const { GoogleGenAI } = require('@google/genai');
 const { v4: uuidv4 }  = require('uuid');
-const { buildIndex, query } = require('./retrieval');
+const { buildIndex } = require('./retrieval');
+const { Pool } = require('pg');
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+});
+
+async function initDB() {
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS documents (
+          id UUID PRIMARY KEY,
+          name VARCHAR(255) NOT NULL,
+          page_count INTEGER NOT NULL,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+      );
+
+      CREATE TABLE IF NOT EXISTS chunks (
+          id SERIAL PRIMARY KEY,
+          document_id UUID REFERENCES documents(id) ON DELETE CASCADE,
+          chunk_index INTEGER NOT NULL,
+          content TEXT NOT NULL,
+          pages INTEGER[] NOT NULL 
+      );
+
+      CREATE TABLE IF NOT EXISTS terms (
+          id SERIAL PRIMARY KEY,
+          term VARCHAR(255) UNIQUE NOT NULL,
+          document_frequency INTEGER DEFAULT 0 
+      );
+
+      CREATE TABLE IF NOT EXISTS chunk_terms (
+          chunk_id INTEGER REFERENCES chunks(id) ON DELETE CASCADE,
+          term_id INTEGER REFERENCES terms(id) ON DELETE CASCADE,
+          term_frequency INTEGER NOT NULL, 
+          PRIMARY KEY (chunk_id, term_id)
+      );
+    `);
+    console.log("✅ Database tables verified/created!");
+  } catch (err) {
+    console.error("❌ Database initialization failed:", err);
+  }
+}
 
 // ── Config ────────────────────────────────────────────────────────────────────
 
@@ -221,11 +262,49 @@ app.post('/api/upload', upload.single('pdf'), async (req, res) => {
     }
 
     const chunks = buildChunks(pageTexts);
-    const index  = buildIndex(chunks);
+    const { tfs, df } = buildIndex(chunks);
     const id     = uuidv4();
     const name   = req.file.originalname;
 
-    docStore[id] = { id, name, pageCount: pageTexts.length, chunks, index, history: [] };
+    // 1. Insert the Document
+    await pool.query(
+      `INSERT INTO documents (id, name, page_count) VALUES ($1, $2, $3)`,
+      [id, name, pageTexts.length]
+    );
+
+    // 2. Insert Terms (Vocabulary)
+    const termIdMap = {};
+    const termPromises = Object.entries(df).map(async ([term, docFreq]) => {
+      const termRes = await pool.query(
+        `INSERT INTO terms (term, document_frequency) VALUES ($1, $2)
+         ON CONFLICT (term) DO UPDATE SET document_frequency = terms.document_frequency + EXCLUDED.document_frequency
+         RETURNING id`,
+        [term, docFreq]
+      );
+      termIdMap[term] = termRes.rows[0].id;
+    });
+    await Promise.all(termPromises);
+
+    // 3. Insert Chunks & Chunk_Terms
+    for (let i = 0; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      const tf = tfs[i];
+      
+      const chunkRes = await pool.query(
+        `INSERT INTO chunks (document_id, chunk_index, content, pages) VALUES ($1, $2, $3, $4) RETURNING id`,
+        [id, i, chunk.text, chunk.pages]
+      );
+      const chunkId = chunkRes.rows[0].id;
+      
+      const promises = [];
+      for (const [term, freq] of Object.entries(tf)) {
+         promises.push(pool.query(
+           `INSERT INTO chunk_terms (chunk_id, term_id, term_frequency) VALUES ($1, $2, $3)`,
+           [chunkId, termIdMap[term], freq]
+         ));
+      }
+      await Promise.all(promises);
+    }
 
     console.log(`[Upload] "${name}" — ${pageTexts.length} pages, ${chunks.length} chunks (${CHUNK_WORDS}-word chunks)`);
 
@@ -242,22 +321,36 @@ app.post('/api/ask', async (req, res) => {
   if (!docId || !question) {
     return res.status(400).json({ error: 'docId and question are required.' });
   }
-  const doc = docStore[docId];
-  if (!doc) {
-    return res.status(404).json({ error: 'Document not found. Please re-upload.' });
+  const docRes = await pool.query('SELECT name FROM documents WHERE id = $1', [docId]);
+  if (docRes.rows.length === 0) {
+    return res.status(404).json({ error: 'Document not found.' });
   }
 
-  // Determine which Gemini model to use (honour last-known working model per doc)
-  const model = doc.activeModel || MODEL_PRIMARY;
+  const model = docStore[docId]?.activeModel || MODEL_PRIMARY;
 
-  // Step 1: Expand query for better retrieval coverage
+  // Step 1: Prepare query tokens
   const alternatives = await expandQuery(question, model);
-  if (alternatives.length) {
-    console.log(`[QueryExpansion] "${question}"\n  → also: ${alternatives.join(' | ')}`);
-  }
+  const allPhrasings = [question, ...alternatives].join(' ').toLowerCase();
+  const qTokens = allPhrasings.replace(/[^a-z0-9\s]/g, ' ').split(/\s+/).filter(t => t.length > 1);
 
-  // Step 2: Retrieve top-k chunks using all phrasings
-  const results = retrieveChunks(doc.index, question, alternatives, TOP_K);
+  // Step 2: Run dynamic TF-IDF query in PostgreSQL
+  const querySql = `
+    SELECT c.pages, c.content as text,
+           SUM(ct.term_frequency * (LOG((SELECT COUNT(*) FROM chunks WHERE document_id = $1) / (t.document_frequency + 1.0)) + 1)) as score
+    FROM chunks c
+    JOIN chunk_terms ct ON c.id = ct.chunk_id
+    JOIN terms t ON ct.term_id = t.id
+    WHERE c.document_id = $1 AND t.term = ANY($2)
+    GROUP BY c.id, c.pages, c.content
+    ORDER BY score DESC
+    LIMIT $3
+  `;
+  const resultRes = await pool.query(querySql, [docId, qTokens, TOP_K]);
+  const results = resultRes.rows;
+
+  // Keep history working in memory for this tutorial
+  if (!docStore[docId]) docStore[docId] = { history: [] }; 
+  const doc = docStore[docId];
 
   // ── Citation verification log ──────────────────────────────────────────────
   console.log(`\n[Retrieval] Query: "${question}" — ${results.length} chunks:`);
@@ -347,31 +440,52 @@ app.post('/api/ask', async (req, res) => {
 });
 
 // GET /api/docs
-app.get('/api/docs', (_req, res) => {
-  res.json(Object.values(docStore).map(d => ({
-    id: d.id, name: d.name,
-    pageCount: d.pageCount, chunkCount: d.chunks.length,
-    model: d.activeModel || MODEL_PRIMARY,
-  })));
+app.get('/api/docs', async (_req, res) => {
+  try {
+    const docsRes = await pool.query(
+      `SELECT d.id, d.name, d.page_count as "pageCount", COUNT(c.id)::int as "chunkCount"
+       FROM documents d
+       LEFT JOIN chunks c ON d.id = c.document_id
+       GROUP BY d.id, d.name, d.page_count`
+    );
+    res.json(docsRes.rows.map(d => ({
+      ...d,
+      model: docStore[d.id]?.activeModel || MODEL_PRIMARY
+    })));
+  } catch (err) {
+    console.error('Failed to fetch documents:', err);
+    res.status(500).json({ error: 'Failed to fetch documents.' });
+  }
 });
 
 // DELETE /api/docs/:id/history  — clear only conversation history
 app.delete('/api/docs/:id/history', (req, res) => {
-  const doc = docStore[req.params.id];
-  if (!doc) return res.status(404).json({ error: 'Not found.' });
-  doc.history = [];
+  if (docStore[req.params.id]) {
+    docStore[req.params.id].history = [];
+  }
   console.log(`[History] Cleared for doc ${req.params.id}`);
   res.json({ ok: true });
 });
 
 // DELETE /api/docs/:id  — remove document entirely
-app.delete('/api/docs/:id', (req, res) => {
-  if (!docStore[req.params.id]) return res.status(404).json({ error: 'Not found.' });
-  delete docStore[req.params.id];
-  res.json({ ok: true });
+app.delete('/api/docs/:id', async (req, res) => {
+  try {
+    const docId = req.params.id;
+    const delRes = await pool.query('DELETE FROM documents WHERE id = $1', [docId]);
+    if (delRes.rowCount === 0) {
+      return res.status(404).json({ error: 'Not found.' });
+    }
+    delete docStore[docId];
+    console.log(`[Document] Deleted ${docId}`);
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Delete document error:', err);
+    res.status(500).json({ error: 'Failed to delete document.' });
+  }
 });
 
 // ── Start ─────────────────────────────────────────────────────────────────────
+initDB();
 
 app.listen(PORT, () => {
   console.log(`\n✅  PDF Q&A Assistant running at http://localhost:${PORT}`);
